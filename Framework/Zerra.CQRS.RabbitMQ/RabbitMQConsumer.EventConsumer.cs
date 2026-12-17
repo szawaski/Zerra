@@ -36,6 +36,9 @@ namespace Zerra.CQRS.RabbitMQ
             private readonly SemaphoreSlim throttle;
             private readonly ConcurrentHashSet<Task> handling = new();
             private static readonly Action<Task, object?> removeHandling = static (task, state) => _ = ((ConcurrentHashSet<Task>)state!).Remove(task);
+            //a delivery that started before Close can still ack after it, disposing waits for these before it looks at what is being handled
+            private int receiving;
+            private readonly TaskCompletionSource<bool> receivingStopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
             public EventConsumer(int maxConcurrent, string topic, ConcurrentDictionary<string, Type> eventTypes, INetworkSerializer serializer, IEncryptor? encryptor, ICompressor? compressor, ILogger? log, string? environment, string serviceName, EventConsumerMode eventConsumerMode, HandleRemoteEventDispatch handlerAsync)
             {
@@ -105,30 +108,43 @@ namespace Zerra.CQRS.RabbitMQ
 
                     consumer.ReceivedAsync += async (sender, e) =>
                     {
+                        _ = Interlocked.Increment(ref receiving);
                         try
                         {
-                            await throttle.WaitAsync(canceller.Token);
-                        }
-                        catch (OperationCanceledException)
-                        {
-                            return;
-                        }
+                            //not acked, the broker sends it again once the channel closes
+                            if (canceller.IsCancellationRequested)
+                                return;
 
-                        try
-                        {
-                            await consumer.Channel.BasicAckAsync(e.DeliveryTag, false);
-                        }
-                        catch (Exception ex)
-                        {
-                            log?.Error(topic, ex);
-                            _ = throttle.Release();
-                            return;
-                        }
+                            try
+                            {
+                                await throttle.WaitAsync(canceller.Token);
+                            }
+                            catch (OperationCanceledException)
+                            {
+                                return;
+                            }
 
-                        var body = e.Body.ToArray();
-                        var handleTask = Task.Run(() => HandleMessage(body));
-                        _ = handling.Add(handleTask);
-                        _ = handleTask.ContinueWith(removeHandling, handling, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                            try
+                            {
+                                await consumer.Channel.BasicAckAsync(e.DeliveryTag, false);
+                            }
+                            catch (Exception ex)
+                            {
+                                log?.Error(topic, ex);
+                                _ = throttle.Release();
+                                return;
+                            }
+
+                            var body = e.Body.ToArray();
+                            var handleTask = Task.Run(() => HandleMessage(body));
+                            _ = handling.Add(handleTask);
+                            _ = handleTask.ContinueWith(removeHandling, handling, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                        }
+                        finally
+                        {
+                            if (Interlocked.Decrement(ref receiving) == 0 && canceller.IsCancellationRequested)
+                                _ = receivingStopped.TrySetResult(true);
+                        }
                     };
 
                     //raised for a cancel from the broker, such as the queue being deleted, as well as for the one made by Close
@@ -230,6 +246,9 @@ namespace Zerra.CQRS.RabbitMQ
             {
                 Close();
 
+                if (Volatile.Read(ref receiving) != 0)
+                    receivingStopped.Task.Wait();
+
                 //waits for the messages already received, the ones that completed were already removed
                 for (; ; )
                 {
@@ -265,6 +284,9 @@ namespace Zerra.CQRS.RabbitMQ
             public async ValueTask DisposeAsync()
             {
                 Close();
+
+                if (Volatile.Read(ref receiving) != 0)
+                    await receivingStopped.Task;
 
                 //waits for the messages already received, the ones that completed were already removed
                 for (; ; )
