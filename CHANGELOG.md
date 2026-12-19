@@ -1,5 +1,10 @@
 # Changelog
 
+## 6.0.1
+
+- Fixed RabbitMQ command consumers losing a command that arrived while the service was stopping, such as on SIGTERM.
+- Fixed `WaitForExit` and `WaitForExitAsync` never returning when another bus in the process was stopped while waiting.
+
 ## 6.0.0
 
 Zerra 6 replaces assembly scanning and configuration files with explicit setup in code. [Upgrading from Zerra 5](docs/UpgradeV5ToV6.md) walks through moving a solution step by step. Zerra 5 and 6 services use different wire formats, so services that share messages upgrade together.

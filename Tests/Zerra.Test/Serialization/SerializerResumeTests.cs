@@ -237,8 +237,8 @@ namespace Zerra.Test.Serialization
         }
 
     }
-#endif
 
     [CollectionDefinition(nameof(SerializerTestingMode), DisableParallelization = true)]
     public sealed class SerializerTestingMode { }
+#endif
 }

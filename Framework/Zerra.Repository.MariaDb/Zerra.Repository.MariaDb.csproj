@@ -16,7 +16,7 @@
     </PropertyGroup>
 
     <PropertyGroup>
-        <Version>6.0.0</Version>
+        <Version>6.0.1</Version>
         <Authors>Steven Zawaski</Authors>
         <Company>KaKush LLC</Company>
         <Copyright>KaKush LLC</Copyright>
@@ -35,7 +35,7 @@
     </ItemGroup>
 
     <ItemGroup>
-        <PackageReference Include="MySqlConnector" Version="2.6.2" />
+        <PackageReference Include="MySqlConnector" Version="3.0.0" />
     </ItemGroup>
 
     <ItemGroup>
