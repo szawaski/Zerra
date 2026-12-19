@@ -162,6 +162,8 @@ namespace Zerra.CQRS
             lock (exitLock)
             {
                 AppDomain.CurrentDomain.ProcessExit -= OnProcessExit;
+                processWaiter?.Dispose();
+                processWaiter = null;
                 processStopped?.Set();
             }
         }
@@ -170,9 +172,6 @@ namespace Zerra.CQRS
         public void StopServices()
         {
             context.Log?.Info($"{nameof(Bus)} Shutting Down");
-
-            if (processWaiter is not null)
-                processWaiter.Dispose();
 
             //the server side stops before the client side, the handlers still running may send and call through the clients
             CloseServerSide();
@@ -195,9 +194,6 @@ namespace Zerra.CQRS
         public async Task StopServicesAsync()
         {
             context.Log?.Info($"{nameof(Bus)} Shutting Down");
-
-            if (processWaiter is not null)
-                processWaiter.Dispose();
 
             //the server side stops before the client side, the handlers still running may send and call through the clients
             CloseServerSide();
