@@ -56,6 +56,15 @@ namespace Zerra.CQRS.Network
         /// A throttle to limit the number of requests processed simulataneously.
         /// </summary>
         protected SemaphoreSlim? throttle = null;
+        /// <summary>
+        /// The connection and handler tasks still running, each removed once it completes, so disposing can wait for the rest.
+        /// A command or event handled after responding is added as its own task.
+        /// </summary>
+        protected readonly ConcurrentHashSet<Task> running = new();
+        /// <summary>
+        /// Removes a completed task from <see cref="running"/>, given as the continuation of each task added with <see cref="running"/> as its state.
+        /// </summary>
+        protected static readonly Action<Task, object?> removeRunning = static (task, state) => _ = ((ConcurrentHashSet<Task>)state!).Remove(task);
 
         private readonly string serviceUrl;
 
@@ -171,7 +180,7 @@ namespace Zerra.CQRS.Network
                             listeners[j].Dispose();
                         throw;
                     }
-                    listeners[i] = new SocketListener(socket, Handle);
+                    listeners[i] = new SocketListener(socket, HandleConnection);
                 }
                 this.listeners = listeners;
 
@@ -192,20 +201,45 @@ namespace Zerra.CQRS.Network
         /// <returns>A Task to await completion of handling the request.</returns>
         protected abstract Task Handle(Socket socket, CancellationToken cancellationToken);
 
+        private Task HandleConnection(Socket socket, CancellationToken cancellationToken)
+        {
+            //tracked before handling starts, a request already received starts its handler before Handle returns its task
+            var tracked = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _ = running.Add(tracked.Task);
+            _ = tracked.Task.ContinueWith(removeRunning, running, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            var task = Handle(socket, cancellationToken);
+            _ = task.ContinueWith(static (_, state) => ((TaskCompletionSource<bool>)state!).SetResult(true), tracked, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            return task;
+        }
+
         void IQueryServer.Close()
         {
-            Dispose();
+            Close();
             _ = Log.InfoAsync($"{thisType.GetNiceName()} Query Server Closed On {this.serviceUrl}");
         }
         void ICommandConsumer.Close()
         {
-            Dispose();
+            Close();
             _ = Log.InfoAsync($"{thisType.GetNiceName()} Command Consumer Closed On {this.serviceUrl}");
         }
         void IEventConsumer.Close()
         {
-            Dispose();
+            Close();
             _ = Log.InfoAsync($"{thisType.GetNiceName()} Event Consumer Closed On {this.serviceUrl}");
+        }
+
+        //stops accepting connections, disposing waits for what was already received
+        private void Close()
+        {
+            lock (types)
+            {
+                if (listeners is not null)
+                {
+                    foreach (var listener in listeners)
+                        listener.Dispose();
+                    listeners = null;
+                }
+            }
         }
 
         /// <inheritdoc />
@@ -215,15 +249,32 @@ namespace Zerra.CQRS.Network
             {
                 if (disposed)
                     return;
+                disposed = true;
                 if (listeners is not null)
                 {
                     foreach (var listener in listeners)
                         listener.Dispose();
                     listeners = null;
                 }
-                types.Dispose();
-                disposed = true;
             }
+
+            //waits for the connections and handlers still running, with the listeners closed nothing new starts
+            for (; ; )
+            {
+                var pending = running.Where(x => !x.IsCompleted).ToArray();
+                if (pending.Length == 0)
+                    break;
+                try
+                {
+                    Task.WaitAll(pending);
+                }
+                catch (AggregateException)
+                {
+                    //disposing only waits, a connection or handler that failed reports that itself
+                }
+            }
+
+            types.Dispose();
             GC.SuppressFinalize(this);
         }
     }

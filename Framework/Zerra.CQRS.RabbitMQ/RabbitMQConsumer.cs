@@ -122,9 +122,20 @@ namespace Zerra.CQRS.RabbitMQ
         }
         private void Close()
         {
+            //stops the deliveries, the connection stays open so the messages already received can still be acknowledged and replied to
             foreach (var exchange in commandExchanges.Values.Where(x => x.IsOpen))
-                exchange.Dispose();
+                exchange.Close();
             foreach (var exchange in eventExchanges.Values.Where(x => x.IsOpen))
+                exchange.Close();
+        }
+
+        public void Dispose()
+        {
+            this.Close();
+            //each exchange waits for the messages it is still handling, then closing its channel returns the unacknowledged ones to their queue
+            foreach (var exchange in commandExchanges.Values)
+                exchange.Dispose();
+            foreach (var exchange in eventExchanges.Values)
                 exchange.Dispose();
             this.commandExchanges.Clear();
             this.eventExchanges.Clear();
@@ -135,11 +146,7 @@ namespace Zerra.CQRS.RabbitMQ
                 this.connection.Dispose();
                 this.connection = null;
             }
-        }
 
-        public void Dispose()
-        {
-            this.Close();
             GC.SuppressFinalize(this);
         }
 

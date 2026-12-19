@@ -8,6 +8,9 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
+#if NET6_0_OR_GREATER
+using System.Runtime.InteropServices;
+#endif
 using System.Security;
 using System.Security.Principal;
 using System.Threading;
@@ -49,6 +52,15 @@ namespace Zerra.CQRS
         private static readonly SemaphoreSlim setupLock = new(1, 1);
 
         private static SemaphoreSlim? processWaiter = null;
+        private static ManualResetEventSlim? processStopped = null;
+        //how long stopping waits for the consumers and servers to finish what they already received
+        private static readonly TimeSpan shutdownTimeout = TimeSpan.FromSeconds(30);
+        //the time on top of the shutdown timeout for disposing the producers, consumers, clients, and servers
+        private static readonly TimeSpan processExitDisposeTime = TimeSpan.FromSeconds(10);
+#if NET6_0_OR_GREATER
+        private static PosixSignalRegistration? sigTermRegistration = null;
+        private static PosixSignalRegistration? sigIntRegistration = null;
+#endif
         private static int maxConcurrentQueries = Environment.ProcessorCount * 32;
         private static int maxConcurrentCommandsPerTopic = Environment.ProcessorCount * 8;
         private static int maxConcurrentEventsPerTopic = Environment.ProcessorCount * 16;
@@ -2098,8 +2110,59 @@ namespace Zerra.CQRS
 
             try
             {
+                //the consumers and servers stop receiving before anything is disposed, the handlers still running may send and call through the producers and clients
+                var serverSide = new HashSet<object>();
+                foreach (var commandConsumer in commandConsumers)
+                {
+                    commandConsumer.Close();
+                    _ = serverSide.Add(commandConsumer);
+                }
+                foreach (var eventConsumer in eventConsumers)
+                {
+                    eventConsumer.Close();
+                    _ = serverSide.Add(eventConsumer);
+                }
+                foreach (var server in queryServers)
+                {
+                    server.Close();
+                    _ = serverSide.Add(server);
+                }
+
+                //disposing each consumer and server waits for everything it already received, however long that takes, the shutdown timeout limits the stop as a whole
+                var serverSideDisposing = Task.Run(() => DisposeServerSideAsync(serverSide));
+                using (var delayCanceller = new CancellationTokenSource())
+                {
+                    if (await Task.WhenAny(serverSideDisposing, Task.Delay(shutdownTimeout, delayCanceller.Token)) == serverSideDisposing)
+                    {
+                        delayCanceller.Cancel();
+                        try
+                        {
+                            await serverSideDisposing;
+                        }
+                        catch (Exception ex)
+                        {
+                            _ = Log.ErrorAsync(ex);
+                        }
+                    }
+                    else
+                    {
+                        _ = Log.WarnAsync($"{nameof(Bus)} stopped waiting for the consumers and servers to finish what they received after {shutdownTimeout}");
+                    }
+                }
+                commandConsumers.Clear();
+                eventConsumers.Clear();
+                queryServers.Clear();
+
+                //the consumers and servers were disposed above, or are still being disposed after the timeout
                 var asyncDisposed = new HashSet<IAsyncDisposable>();
                 var disposed = new HashSet<IDisposable>();
+                foreach (var item in serverSide)
+                {
+                    if (item is IAsyncDisposable asyncDisposable)
+                        _ = asyncDisposed.Add(asyncDisposable);
+                    if (item is IDisposable disposable)
+                        _ = disposed.Add(disposable);
+                }
 
                 foreach (var commandProducer in commandProducers.Values)
                 {
@@ -2116,22 +2179,6 @@ namespace Zerra.CQRS
                 }
                 commandProducers.Clear();
 
-                foreach (var commandConsumer in commandConsumers)
-                {
-                    commandConsumer.Close();
-                    if (commandConsumer is IAsyncDisposable asyncDisposable && !asyncDisposed.Contains(asyncDisposable))
-                    {
-                        await asyncDisposable.DisposeAsync();
-                        _ = asyncDisposed.Add(asyncDisposable);
-                    }
-                    else if (commandConsumer is IDisposable disposable && !disposed.Contains(disposable))
-                    {
-                        disposable.Dispose();
-                        _ = disposed.Add(disposable);
-                    }
-                }
-                commandConsumers.Clear();
-
                 foreach (var eventProducer in eventProducers.Values)
                 {
                     if (eventProducer is IAsyncDisposable asyncDisposable && !asyncDisposed.Contains(asyncDisposable))
@@ -2146,22 +2193,6 @@ namespace Zerra.CQRS
                     }
                 }
                 eventProducers.Clear();
-
-                foreach (var eventConsumer in eventConsumers)
-                {
-                    eventConsumer.Close();
-                    if (eventConsumer is IAsyncDisposable asyncDisposable && !asyncDisposed.Contains(asyncDisposable))
-                    {
-                        await asyncDisposable.DisposeAsync();
-                        _ = asyncDisposed.Add(asyncDisposable);
-                    }
-                    else if (eventConsumer is IDisposable disposable && !disposed.Contains(disposable))
-                    {
-                        disposable.Dispose();
-                        _ = disposed.Add(disposable);
-                    }
-                }
-                eventConsumers.Clear();
 
                 if (busLogger is not null)
                 {
@@ -2192,22 +2223,6 @@ namespace Zerra.CQRS
                     }
                 }
                 queryClients.Clear();
-
-                foreach (var server in queryServers)
-                {
-                    server.Close();
-                    if (server is IAsyncDisposable asyncDisposable && !asyncDisposed.Contains(asyncDisposable))
-                    {
-                        await asyncDisposable.DisposeAsync();
-                        _ = asyncDisposed.Add(asyncDisposable);
-                    }
-                    else if (server is IDisposable disposable && !disposed.Contains(disposable))
-                    {
-                        disposable.Dispose();
-                        _ = disposed.Add(disposable);
-                    }
-                }
-                queryServers.Clear();
             }
             finally
             {
@@ -2216,17 +2231,81 @@ namespace Zerra.CQRS
             }
         }
 
-        private static void HandleProcessExit() => HandleProcessExit(null, null);
+        private static async Task DisposeServerSideAsync(HashSet<object> serverSide)
+        {
+            foreach (var item in serverSide)
+            {
+                try
+                {
+                    if (item is IAsyncDisposable asyncDisposable)
+                        await asyncDisposable.DisposeAsync();
+                    else if (item is IDisposable disposable)
+                        disposable.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    _ = Log.ErrorAsync(ex);
+                }
+            }
+        }
+
+        private static void HandleProcessExit()
+        {
+            lock (exitLock)
+            {
+                if (exited)
+                    return;
+                exited = true;
+                _ = processWaiter?.Release();
+            }
+        }
         private static void HandleProcessExit(object? sender, EventArgs? e)
+        {
+            ManualResetEventSlim? stopped;
+            lock (exitLock)
+            {
+                stopped = processStopped;
+            }
+            HandleProcessExit();
+            //the runtime terminates as soon as the ProcessExit handlers return, so hold it here until the services have stopped
+            _ = stopped?.Wait(shutdownTimeout + processExitDisposeTime);
+        }
+
+#if NET6_0_OR_GREATER
+        //SIGTERM doesn't raise ProcessExit, the process ends right away unless the signal is handled here
+        private static void RegisterPosixSignals()
+        {
+            try
+            {
+                sigTermRegistration = PosixSignalRegistration.Create(PosixSignal.SIGTERM, OnPosixSignal);
+                sigIntRegistration = PosixSignalRegistration.Create(PosixSignal.SIGINT, OnPosixSignal);
+            }
+            catch (PlatformNotSupportedException) { }
+        }
+
+        private static void UnregisterPosixSignals()
+        {
+            sigTermRegistration?.Dispose();
+            sigTermRegistration = null;
+            sigIntRegistration?.Dispose();
+            sigIntRegistration = null;
+        }
+
+        private static void OnPosixSignal(PosixSignalContext context)
+        {
+            //replace the default termination with a graceful stop, the process ends when the caller of WaitForExit returns
+            context.Cancel = true;
+            HandleProcessExit();
+        }
+#endif
+
+        private static void CompleteWaitForExit()
         {
             lock (exitLock)
             {
                 exited = true;
-                if (processWaiter is not null)
-                {
-                    AppDomain.CurrentDomain.ProcessExit -= HandleProcessExit;
-                    _ = processWaiter.Release();
-                }
+                AppDomain.CurrentDomain.ProcessExit -= HandleProcessExit;
+                processStopped?.Set();
             }
         }
 
@@ -2242,14 +2321,33 @@ namespace Zerra.CQRS
                 if (exited)
                     return;
                 processWaiter = new SemaphoreSlim(0, 1);
+                processStopped = new ManualResetEventSlim(false);
                 AppDomain.CurrentDomain.ProcessExit += HandleProcessExit;
+#if NET6_0_OR_GREATER
+                RegisterPosixSignals();
+#endif
             }
             try
             {
                 processWaiter.Wait(cancellationToken);
             }
             catch { }
-            Task.Run(StopServicesAsync).GetAwaiter().GetResult();
+            lock (exitLock)
+            {
+                exited = true;
+#if NET6_0_OR_GREATER
+                //a second signal while stopping gets the default termination
+                UnregisterPosixSignals();
+#endif
+            }
+            try
+            {
+                Task.Run(StopServicesAsync).GetAwaiter().GetResult();
+            }
+            finally
+            {
+                CompleteWaitForExit();
+            }
         }
 
         /// <summary>
@@ -2264,14 +2362,33 @@ namespace Zerra.CQRS
                 if (exited)
                     return;
                 processWaiter = new SemaphoreSlim(0, 1);
+                processStopped = new ManualResetEventSlim(false);
                 AppDomain.CurrentDomain.ProcessExit += HandleProcessExit;
+#if NET6_0_OR_GREATER
+                RegisterPosixSignals();
+#endif
             }
             try
             {
                 await processWaiter.WaitAsync(cancellationToken);
             }
             catch { }
-            await StopServicesAsync();
+            lock (exitLock)
+            {
+                exited = true;
+#if NET6_0_OR_GREATER
+                //a second signal while stopping gets the default termination
+                UnregisterPosixSignals();
+#endif
+            }
+            try
+            {
+                await StopServicesAsync();
+            }
+            finally
+            {
+                CompleteWaitForExit();
+            }
         }
     }
 }

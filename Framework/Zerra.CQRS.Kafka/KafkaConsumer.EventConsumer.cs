@@ -8,6 +8,7 @@ using System.Linq;
 using System.Security.Claims;
 using System.Threading;
 using System.Threading.Tasks;
+using Zerra.Collections;
 using Zerra.Encryption;
 using Zerra.Logging;
 
@@ -24,6 +25,9 @@ namespace Zerra.CQRS.Kafka
             private readonly SymmetricConfig? symmetricConfig;
             private readonly HandleRemoteEventDispatch handlerAsync;
             private readonly CancellationTokenSource canceller;
+            private readonly ConcurrentHashSet<Task> handling = new();
+            private static readonly Action<Task, object?> removeHandling = static (task, state) => _ = ((ConcurrentHashSet<Task>)state!).Remove(task);
+            private Task? listening;
             //well within max.poll.interval.ms, librdkafka's default is 5 minutes
             private static readonly TimeSpan busyPollInterval = TimeSpan.FromSeconds(10);
             //every event consumer gets its own group so each one receives every event, it's kept across retries and deleted when the consumer stops
@@ -52,7 +56,7 @@ namespace Zerra.CQRS.Kafka
                 if (IsOpen)
                     return;
                 IsOpen = true;
-                _ = Task.Run(() => ListeningThread(commonHost, handlerAsync));
+                listening = Task.Run(() => ListeningThread(commonHost, handlerAsync));
             }
 
             public Task ListeningThread(string host, string? userName, string? password, HandleRemoteEventDispatch handlerAsync) => ListeningThread(KafkaCommon.GetHost(host, userName, password), handlerAsync);
@@ -129,7 +133,10 @@ namespace Zerra.CQRS.Kafka
                                     throw;
                                 }
 
-                                _ = Task.Run(() => HandleMessage(throttle, consumerResult, handlerAsync));
+                                var handleTask = Task.Run(() => HandleMessage(throttle, consumerResult, handlerAsync));
+                                //tracked until it completes so disposing waits for it
+                                _ = handling.Add(handleTask);
+                                _ = handleTask.ContinueWith(removeHandling, handling, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
 
                                 if (canceller.IsCancellationRequested)
                                     break;
@@ -212,9 +219,42 @@ namespace Zerra.CQRS.Kafka
                 }
             }
 
+            public void Close()
+            {
+                canceller.Cancel();
+            }
+
             public void Dispose()
             {
                 canceller.Cancel();
+
+                //waits for the listener to stop so nothing new starts, then for the messages it already received, the ones that completed were already removed
+                if (listening is not null)
+                {
+                    try
+                    {
+                        listening.Wait();
+                    }
+                    catch (AggregateException ex)
+                    {
+                        _ = Log.ErrorAsync(topic, ex.InnerException ?? ex);
+                    }
+                }
+                for (; ; )
+                {
+                    var pending = handling.Where(x => !x.IsCompleted).ToArray();
+                    if (pending.Length == 0)
+                        break;
+                    try
+                    {
+                        Task.WaitAll(pending);
+                    }
+                    catch (AggregateException ex)
+                    {
+                        _ = Log.ErrorAsync(topic, ex.InnerException ?? ex);
+                    }
+                }
+
                 canceller.Dispose();
             }
         }

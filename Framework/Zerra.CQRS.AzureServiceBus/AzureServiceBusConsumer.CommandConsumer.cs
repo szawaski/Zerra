@@ -10,6 +10,7 @@ using System.Linq;
 using System.Security.Claims;
 using System.Threading;
 using System.Threading.Tasks;
+using Zerra.Collections;
 using Zerra.Encryption;
 using Zerra.Logging;
 using Zerra.CQRS.Network;
@@ -30,6 +31,9 @@ namespace Zerra.CQRS.AzureServiceBus
             private readonly HandleRemoteCommandDispatch handlerAwaitAsync;
             private readonly HandleRemoteCommandWithResultDispatch handlerWithResultAwaitAsync;
             private readonly CancellationTokenSource canceller;
+            private readonly ConcurrentHashSet<Task> handling = new();
+            private static readonly Action<Task, object?> removeHandling = static (task, state) => _ = ((ConcurrentHashSet<Task>)state!).Remove(task);
+            private Task? listening;
 
             //One sender per producer's acknowledgement queue, reused for every reply to it instead of opening a link to the broker per reply.
             //The broker deletes an acknowledgement queue once it's idle for DeleteWhenIdleTimeout, so a sender idle that long is dropped by the next sweep,
@@ -76,7 +80,7 @@ namespace Zerra.CQRS.AzureServiceBus
                 if (IsOpen)
                     return;
                 IsOpen = true;
-                _ = Task.Run(() => ListeningThread(commonNamespace, client));
+                listening = Task.Run(() => ListeningThread(commonNamespace, client));
             }
 
             private async Task ListeningThread(AzureServiceBusCommonNamespace commonNamespace, ServiceBusClient client)
@@ -119,7 +123,10 @@ namespace Zerra.CQRS.AzureServiceBus
                                 continue;
                             }
 
-                            _ = Task.Run(() => HandleMessage(throttle, client, serviceBusMessage));
+                            var handleTask = Task.Run(() => HandleMessage(throttle, client, serviceBusMessage));
+                            //tracked until it completes so disposing waits for it
+                            _ = handling.Add(handleTask);
+                            _ = handleTask.ContinueWith(removeHandling, handling, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
 
                             if (canceller.IsCancellationRequested || commandCounter.ReceiveLimitReached)
                                 break;
@@ -177,9 +184,9 @@ namespace Zerra.CQRS.AzureServiceBus
 
                     inHandlerContext = true;
                     if (message.HasResult)
-                        result = await handlerWithResultAwaitAsync(command, message.Source, false, canceller.Token);
+                        result = await handlerWithResultAwaitAsync(command, message.Source, false, CancellationToken.None); //closing lets it finish instead of cancelling it
                     else if (awaitResponse)
-                        await handlerAwaitAsync(command, message.Source, false, canceller.Token);
+                        await handlerAwaitAsync(command, message.Source, false, CancellationToken.None); //closing lets it finish instead of cancelling it
                     else
                         await handlerAsync(command, message.Source, false, default);
                     inHandlerContext = false;
@@ -260,9 +267,42 @@ namespace Zerra.CQRS.AzureServiceBus
                 }
             }
 
+            public void Close()
+            {
+                canceller.Cancel();
+            }
+
             public void Dispose()
             {
                 canceller.Cancel();
+
+                //waits for the listener to stop so nothing new starts, then for the messages it already received, the ones that completed were already removed
+                if (listening is not null)
+                {
+                    try
+                    {
+                        listening.Wait();
+                    }
+                    catch (AggregateException ex)
+                    {
+                        _ = Log.ErrorAsync(queue, ex.InnerException ?? ex);
+                    }
+                }
+                for (; ; )
+                {
+                    var pending = handling.Where(x => !x.IsCompleted).ToArray();
+                    if (pending.Length == 0)
+                        break;
+                    try
+                    {
+                        Task.WaitAll(pending);
+                    }
+                    catch (AggregateException ex)
+                    {
+                        _ = Log.ErrorAsync(queue, ex.InnerException ?? ex);
+                    }
+                }
+
                 canceller.Dispose();
             }
         }

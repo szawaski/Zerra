@@ -296,6 +296,9 @@ namespace Zerra.CQRS.Network
                                 {
                                     if (commandHandlerAsync is null) throw new InvalidOperationException($"{nameof(TcpRawCqrsServer)} is not setup");
                                     var commandHandlerTask = Task.Run(() => commandHandlerAsync(command, data.Source, false, default));
+                                    //tracked until the handler finishes so disposing waits for it
+                                    _ = running.Add(commandHandlerTask);
+                                    _ = commandHandlerTask.ContinueWith(removeRunning, running, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
                                     _ = commandHandlerTask.ContinueWith(x => commandCounter.CompleteReceive(throttle));
                                     throttleReleasedByContinuation = true;
                                     hasResult = false;
@@ -312,6 +315,9 @@ namespace Zerra.CQRS.Network
                                 if (eventHandlerAsync is null)
                                     throw new InvalidOperationException($"{nameof(TcpRawCqrsServer)} is not setup");
                                 var eventHandlerTask = Task.Run(() => eventHandlerAsync(@event, data.Source, false));
+                                //tracked until the handler finishes so disposing waits for it
+                                _ = running.Add(eventHandlerTask);
+                                _ = eventHandlerTask.ContinueWith(removeRunning, running, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
                                 _ = eventHandlerTask.ContinueWith(x => throttle.Release());
                                 throttleReleasedByContinuation = true;
                                 hasResult = false;

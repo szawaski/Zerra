@@ -28,6 +28,9 @@ namespace Zerra.CQRS.RabbitMQ
 
             private IModel? channel = null;
             private readonly SemaphoreSlim throttle;
+            //a delivery being handled when closing finishes before the channel closes, disposing waits for these
+            private int receiving;
+            private readonly TaskCompletionSource<bool> receivingStopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
             public EventConsumer(int maxConcurrent, string topic, SymmetricConfig? symmetricConfig, string? environment, HandleRemoteEventDispatch handlerAsync)
             {
@@ -74,55 +77,75 @@ namespace Zerra.CQRS.RabbitMQ
 
                     consumer.Received += async (sender, e) =>
                     {
-                        await throttle.WaitAsync(canceller.Token);
-
+                        _ = Interlocked.Increment(ref receiving);
                         try
                         {
-                            //delivery tags belong to the channel that delivered, a reconnect may have replaced this.channel while waiting on the throttle
-                            consumer.Model.BasicAck(e.DeliveryTag, false);
-                        }
-                        catch (Exception ex)
-                        {
-                            //the channel closed, the broker redelivers the unacknowledged message after reconnecting
-                            _ = Log.ErrorAsync(topic, ex);
-                            _ = throttle.Release();
-                            return;
-                        }
+                            //not acknowledged, the broker sends it again once the channel closes
+                            if (canceller.IsCancellationRequested)
+                                return;
 
-                        var inHandlerContext = false;
-                        try
-                        {
-                            RabbitMQMessage? message;
-                            if (symmetricConfig is not null)
-                                message = RabbitMQCommon.Deserialize<RabbitMQMessage>(SymmetricEncryptor.Decrypt(symmetricConfig, e.Body.Span));
-                            else
-                                message = RabbitMQCommon.Deserialize<RabbitMQMessage>(e.Body.Span);
-
-                            if (message is null || message.MessageType is null || message.MessageData is null || message.Source is null)
-                                throw new Exception("Invalid Message");
-
-                            var @event = RabbitMQCommon.Deserialize(message.MessageData, message.MessageType) as IEvent;
-                            if (@event is null)
-                                throw new Exception("Invalid Message");
-
-                            if (message.Claims is not null)
+                            try
                             {
-                                var claimsIdentity = new ClaimsIdentity(message.Claims.Select(x => new Claim(x[0], x[1])), "CQRS");
-                                Thread.CurrentPrincipal = new ClaimsPrincipal(claimsIdentity);
+                                await throttle.WaitAsync(canceller.Token);
+                            }
+                            catch (OperationCanceledException)
+                            {
+                                return;
                             }
 
-                            inHandlerContext = true;
-                            await handlerAsync(@event, message.Source, false);
-                            inHandlerContext = false;
-                        }
-                        catch (Exception ex)
-                        {
-                            if (!inHandlerContext)
+                            try
+                            {
+                                //delivery tags belong to the channel that delivered, a reconnect may have replaced this.channel while waiting on the throttle
+                                consumer.Model.BasicAck(e.DeliveryTag, false);
+                            }
+                            catch (Exception ex)
+                            {
+                                //the channel closed, the broker redelivers the unacknowledged message after reconnecting
                                 _ = Log.ErrorAsync(topic, ex);
+                                _ = throttle.Release();
+                                return;
+                            }
+
+                            var inHandlerContext = false;
+                            try
+                            {
+                                RabbitMQMessage? message;
+                                if (symmetricConfig is not null)
+                                    message = RabbitMQCommon.Deserialize<RabbitMQMessage>(SymmetricEncryptor.Decrypt(symmetricConfig, e.Body.Span));
+                                else
+                                    message = RabbitMQCommon.Deserialize<RabbitMQMessage>(e.Body.Span);
+
+                                if (message is null || message.MessageType is null || message.MessageData is null || message.Source is null)
+                                    throw new Exception("Invalid Message");
+
+                                var @event = RabbitMQCommon.Deserialize(message.MessageData, message.MessageType) as IEvent;
+                                if (@event is null)
+                                    throw new Exception("Invalid Message");
+
+                                if (message.Claims is not null)
+                                {
+                                    var claimsIdentity = new ClaimsIdentity(message.Claims.Select(x => new Claim(x[0], x[1])), "CQRS");
+                                    Thread.CurrentPrincipal = new ClaimsPrincipal(claimsIdentity);
+                                }
+
+                                inHandlerContext = true;
+                                await handlerAsync(@event, message.Source, false);
+                                inHandlerContext = false;
+                            }
+                            catch (Exception ex)
+                            {
+                                if (!inHandlerContext)
+                                    _ = Log.ErrorAsync(topic, ex);
+                            }
+                            finally
+                            {
+                                throttle.Release();
+                            }
                         }
                         finally
                         {
-                            throttle.Release();
+                            if (Interlocked.Decrement(ref receiving) == 0 && canceller.IsCancellationRequested)
+                                _ = receivingStopped.TrySetResult(true);
                         }
                     };
 
@@ -146,10 +169,18 @@ namespace Zerra.CQRS.RabbitMQ
                 }
             }
 
+            public void Close()
+            {
+                canceller.Cancel();
+            }
+
             public void Dispose()
             {
                 canceller.Cancel();
-                canceller.Dispose();
+
+                //waits for the deliveries still being handled, the ones that arrive after closing aren't acknowledged
+                if (Volatile.Read(ref receiving) != 0)
+                    receivingStopped.Task.Wait();
 
                 //the throttle is not disposed: handlers still running after Dispose release it, and a disposed SemaphoreSlim throws ObjectDisposedException on Release
                 //this isn't a leak, SemaphoreSlim.Dispose only frees the wait handle that AvailableWaitHandle creates on first use, which nothing reads,
@@ -162,6 +193,8 @@ namespace Zerra.CQRS.RabbitMQ
                     channel.Dispose();
                     channel = null;
                 }
+
+                canceller.Dispose();
 
                 GC.SuppressFinalize(this);
             }

@@ -110,12 +110,11 @@ namespace Zerra.CQRS.Kafka
         {
             if (isOpen)
             {
+                //stops the listeners, the messages already received keep going until they finish
                 foreach (var exchange in commandExchanges.Values.Where(x => x.IsOpen))
-                    exchange.Dispose();
+                    exchange.Close();
                 foreach (var exchange in eventExchanges.Values.Where(x => x.IsOpen))
-                    exchange.Dispose();
-                this.commandExchanges.Clear();
-                this.eventExchanges.Clear();
+                    exchange.Close();
                 isOpen = false;
             }
         }
@@ -123,6 +122,12 @@ namespace Zerra.CQRS.Kafka
         public void Dispose()
         {
             this.Close();
+            foreach (var exchange in commandExchanges.Values)
+                exchange.Dispose();
+            foreach (var exchange in eventExchanges.Values)
+                exchange.Dispose();
+            this.commandExchanges.Clear();
+            this.eventExchanges.Clear();
         }
 
         void ICommandConsumer.RegisterCommandType(int maxConcurrent, string topic, Type type)

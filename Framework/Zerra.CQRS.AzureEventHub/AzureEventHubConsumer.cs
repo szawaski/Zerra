@@ -37,6 +37,9 @@ namespace Zerra.CQRS.AzureEventHub
 
         private bool isOpen;
         private CancellationTokenSource? canceller = null;
+        private Task? listening;
+        private readonly ConcurrentHashSet<Task> handling = new();
+        private static readonly Action<Task, object?> removeHandling = static (task, state) => _ = ((ConcurrentHashSet<Task>)state!).Remove(task);
 
         private CommandCounter? commandCounter = null;
         private int? maxConcurrent = null;
@@ -98,7 +101,7 @@ namespace Zerra.CQRS.AzureEventHub
             if ((commandCounter is null || handlerAsync is null || handlerAwaitAsync is null) && (eventHandlerAsync is null))
                 throw new Exception($"{nameof(AzureEventHubConsumer)} is not setup");
 
-            _ = Task.Run(ListeningThread);
+            listening = Task.Run(ListeningThread);
         }
 
         private async Task ListeningThread()
@@ -155,7 +158,11 @@ namespace Zerra.CQRS.AzureEventHub
                                 throw new Exception($"{nameof(AzureEventHubConsumer)} is not setup");
                         }
 
-                        _ = Task.Run(() => HandleEvent(throttle, typeName, isCommand, isEvent, partitionEvent, canceller.Token));
+                        //closing lets it finish instead of cancelling it
+                        var handleTask = Task.Run(() => HandleEvent(throttle, typeName, isCommand, isEvent, partitionEvent, CancellationToken.None));
+                        //tracked until it completes so disposing waits for it
+                        _ = handling.Add(handleTask);
+                        _ = handleTask.ContinueWith(removeHandling, handling, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
                     }
                 }
             }
@@ -171,7 +178,7 @@ namespace Zerra.CQRS.AzureEventHub
             }
             finally
             {
-                throttle.Dispose();
+                //the throttle is not disposed: handlers still running after the listener stops release it, and a disposed SemaphoreSlim throws ObjectDisposedException on Release
                 canceller.Dispose();
                 isOpen = false;
             }
@@ -298,6 +305,33 @@ namespace Zerra.CQRS.AzureEventHub
         public void Dispose()
         {
             this.Close();
+
+            //waits for the listener to stop so nothing new starts, then for the messages it already received, the ones that completed were already removed
+            if (listening is not null)
+            {
+                try
+                {
+                    listening.Wait();
+                }
+                catch (AggregateException ex)
+                {
+                    _ = Log.ErrorAsync(ex.InnerException ?? ex);
+                }
+            }
+            for (; ; )
+            {
+                var pending = handling.Where(x => !x.IsCompleted).ToArray();
+                if (pending.Length == 0)
+                    break;
+                try
+                {
+                    Task.WaitAll(pending);
+                }
+                catch (AggregateException ex)
+                {
+                    _ = Log.ErrorAsync(ex.InnerException ?? ex);
+                }
+            }
         }
 
         void ICommandConsumer.RegisterCommandType(int maxConcurrent, string topic, Type type)

@@ -10,6 +10,7 @@ using System.Security.Claims;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using Zerra.Collections;
 using Zerra.Encryption;
 using Zerra.Logging;
 using Zerra.CQRS.Network;
@@ -31,6 +32,9 @@ namespace Zerra.CQRS.Kafka
             private readonly HandleRemoteCommandDispatch handlerAwaitAsync;
             private readonly HandleRemoteCommandWithResultDispatch handlerWithResultAwaitAsync;
             private readonly CancellationTokenSource canceller;
+            private readonly ConcurrentHashSet<Task> handling = new();
+            private static readonly Action<Task, object?> removeHandling = static (task, state) => _ = ((ConcurrentHashSet<Task>)state!).Remove(task);
+            private Task? listening;
             private ProducerConfig? ackProducerConfig;
             private AckProducer? ackProducer;
 
@@ -107,7 +111,7 @@ namespace Zerra.CQRS.Kafka
                 ackProducerConfig = producerConfig;
                 ackProducer = new AckProducer(new ProducerBuilder<string, byte[]>(producerConfig).Build());
 
-                _ = Task.Run(() => ListeningThread(commonHost));
+                listening = Task.Run(() => ListeningThread(commonHost));
             }
 
             private async Task ListeningThread(KafkaCommonHost commonHost)
@@ -186,7 +190,10 @@ namespace Zerra.CQRS.Kafka
                                     throw;
                                 }
 
-                                _ = Task.Run(() => HandleMessage(throttle, consumerResult));
+                                var handleTask = Task.Run(() => HandleMessage(throttle, consumerResult));
+                                //tracked until it completes so disposing waits for it
+                                _ = handling.Add(handleTask);
+                                _ = handleTask.ContinueWith(removeHandling, handling, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
 
                                 //leaving the group hands the partition to another replica now instead of when this one exits
                                 if (canceller.IsCancellationRequested || commandCounter.ReceiveLimitReached)
@@ -244,9 +251,9 @@ namespace Zerra.CQRS.Kafka
 
                         inHandlerContext = true;
                         if (message.HasResult)
-                            result = await handlerWithResultAwaitAsync(command, message.Source, false, canceller.Token);
+                            result = await handlerWithResultAwaitAsync(command, message.Source, false, CancellationToken.None); //closing lets it finish instead of cancelling it
                         else if (awaitResponse)
-                            await handlerAwaitAsync(command, message.Source, false, canceller.Token);
+                            await handlerAwaitAsync(command, message.Source, false, CancellationToken.None); //closing lets it finish instead of cancelling it
                         else
                             await handlerAsync(command, message.Source, false, default);
                         inHandlerContext = false;
@@ -321,9 +328,42 @@ namespace Zerra.CQRS.Kafka
                 }
             }
 
+            public void Close()
+            {
+                canceller.Cancel();
+            }
+
             public void Dispose()
             {
                 canceller.Cancel();
+
+                //waits for the listener to stop so nothing new starts, then for the messages it already received, the ones that completed were already removed
+                if (listening is not null)
+                {
+                    try
+                    {
+                        listening.Wait();
+                    }
+                    catch (AggregateException ex)
+                    {
+                        _ = Log.ErrorAsync(topic, ex.InnerException ?? ex);
+                    }
+                }
+                for (; ; )
+                {
+                    var pending = handling.Where(x => !x.IsCompleted).ToArray();
+                    if (pending.Length == 0)
+                        break;
+                    try
+                    {
+                        Task.WaitAll(pending);
+                    }
+                    catch (AggregateException ex)
+                    {
+                        _ = Log.ErrorAsync(topic, ex.InnerException ?? ex);
+                    }
+                }
+
                 canceller.Dispose();
                 ackProducer?.Dispose();
             }
