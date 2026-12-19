@@ -19,6 +19,11 @@
 .PARAMETER Source
     Feed to push to. Defaults to nuget.org.
 
+.PARAMETER Version
+    Pushes the packages built at this version instead of the version in each .csproj, such as
+    a Zerra 5 release built on its branch and left in bin\Release. Projects without a package
+    at this version are skipped. Can't be used with -Build.
+
 .PARAMETER Build
     Builds each project in Release first.
 
@@ -35,10 +40,13 @@
     .\Publish-Packages.ps1 -DryRun
 .EXAMPLE
     .\Publish-Packages.ps1 -Build
+.EXAMPLE
+    .\Publish-Packages.ps1 -Version 5.4.4 -DryRun
 #>
 param(
     [string]$ApiKey = $env:NUGET_API_KEY,
     [string]$Source = 'https://api.nuget.org/v3/index.json',
+    [string]$Version,
     [switch]$Build,
     [switch]$DryRun,
     [switch]$Force,
@@ -46,6 +54,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
+# building makes the packages of the checked out code, not ones at another version
+if ($Version -and $Build) { throw '-Version and -Build can''t be used together.' }
 
 # SemVer 2 precedence, build metadata ignored
 function Compare-PackageVersion([string]$a, [string]$b) {
@@ -122,8 +133,13 @@ foreach ($projectFile in Get-ChildItem -Path $frameworkPath -Filter '*.csproj' -
     $generatesPackage = $properties | Where-Object { $_.GeneratePackageOnBuild -eq 'true' }
     if (-not $generatesPackage) { continue }
 
-    $version = ($properties | Where-Object { $_.Version } | Select-Object -First 1).Version
-    if (-not $version) { throw "No <Version> in $($projectFile.FullName)" }
+    if ($Version) {
+        $packageVersion = $Version
+    }
+    else {
+        $packageVersion = ($properties | Where-Object { $_.Version } | Select-Object -First 1).Version
+        if (-not $packageVersion) { throw "No <Version> in $($projectFile.FullName)" }
+    }
 
     $packageId = ($properties | Where-Object { $_.PackageId } | Select-Object -First 1).PackageId
     if (-not $packageId) { $packageId = $projectFile.BaseName }
@@ -133,10 +149,10 @@ foreach ($projectFile in Get-ChildItem -Path $frameworkPath -Filter '*.csproj' -
 
     $packages += [pscustomobject]@{
         Id          = $packageId
-        Version     = $version
+        Version     = $packageVersion
         Order       = $order
         ProjectFile = $projectFile.FullName
-        Package     = Join-Path $projectFile.DirectoryName "bin\Release\$packageId.$version.nupkg"
+        Package     = Join-Path $projectFile.DirectoryName "bin\Release\$packageId.$packageVersion.nupkg"
     }
 }
 
@@ -153,7 +169,13 @@ if ($Build) {
 }
 
 $missing = $packages | Where-Object { -not (Test-Path $_.Package) }
-if ($missing) {
+if ($Version) {
+    # projects that weren't in that release have no package at its version
+    $missing | ForEach-Object { Write-Host "Skipped, no $Version package: $($_.Id)" -ForegroundColor DarkGray }
+    $packages = @($packages | Where-Object { Test-Path $_.Package })
+    if ($packages.Count -eq 0) { throw "No packages built at version $Version under $frameworkPath" }
+}
+elseif ($missing) {
     $missing | ForEach-Object { Write-Host "Missing: $($_.Package)" -ForegroundColor Red }
     throw 'Some packages are not built. Build them in Release or run with -Build.'
 }
@@ -239,11 +261,11 @@ for ($i = 0; $i -lt $packages.Count; $i++) {
     }
 
     # on nuget.org delete unlists, the version stays restorable
-    foreach ($version in $package.Unlist) {
-        Write-Host "Unlisting $($package.Id) $version" -ForegroundColor Cyan
-        & dotnet nuget delete $package.Id $version --api-key $ApiKey --source $Source --non-interactive
+    foreach ($unlistVersion in $package.Unlist) {
+        Write-Host "Unlisting $($package.Id) $unlistVersion" -ForegroundColor Cyan
+        & dotnet nuget delete $package.Id $unlistVersion --api-key $ApiKey --source $Source --non-interactive
         if ($LASTEXITCODE -ne 0) {
-            Stop-Publish "unlist of $($package.Id) $version" @($packages | Select-Object -First ($i + 1)) @($packages | Select-Object -Skip ($i + 1))
+            Stop-Publish "unlist of $($package.Id) $unlistVersion" @($packages | Select-Object -First ($i + 1)) @($packages | Select-Object -Skip ($i + 1))
         }
     }
 }
