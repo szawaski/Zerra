@@ -402,7 +402,11 @@ namespace Zerra.Test.CQRS.Network
                         }
                         else
                         {
-                            data = await serializer.DeserializeAsync<ApiRequestData>(context.Request.InputStream, default);
+                            //read the whole body first, Linux's managed HttpListener closes the connection when a chunked body isn't read to the end
+                            using var buffered = new MemoryStream();
+                            await context.Request.InputStream.CopyToAsync(buffered);
+                            buffered.Position = 0;
+                            data = await serializer.DeserializeAsync<ApiRequestData>(buffered, default);
                         }
                         Requests.Enqueue(data!);
                         Paths.Enqueue(context.Request.RawUrl);

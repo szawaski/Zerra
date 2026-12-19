@@ -433,7 +433,11 @@ namespace Zerra.Test.Web
                     {
                         var context = await listener.GetContextAsync();
 
-                        Stream body = context.Request.InputStream;
+                        //read the whole body first, Linux's managed HttpListener closes the connection when a chunked body isn't read to the end
+                        var buffered = new MemoryStream();
+                        await context.Request.InputStream.CopyToAsync(buffered);
+                        buffered.Position = 0;
+                        Stream body = buffered;
                         if (encryptor is not null)
                             body = encryptor.Decrypt(body, false);
                         var data = await serializer.DeserializeAsync<CqrsRequestData>(body, default);
