@@ -107,7 +107,11 @@ namespace Zerra.CQRS.Network
             {
                 var returnTypeDetails = TypeAnalyzer<TReturn>.GetTypeDetail();
 
-                if (returnTypeDetails.IsTask)
+                if (returnTypeDetails.IsTask && !returnTypeDetails.Type.IsGenericType)
+                {
+                    return (TReturn?)(object)CallInternalAsync<object>(throttle, false, interfaceType, methodName, arguments, source, cancellationToken);
+                }
+                else if (returnTypeDetails.IsTask)
                 {
                     var isStream = returnTypeDetails.InnerType == streamType || returnTypeDetails.InnerTypeDetail.BaseTypes.Contains(streamType);
                     var callRequestMethodGeneric = TypeAnalyzer.GetGenericMethodDetail(callRequestAsyncMethod, returnTypeDetails.InnerTypes.ToArray());

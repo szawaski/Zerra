@@ -229,7 +229,7 @@ namespace Zerra.CQRS
                 isStream = methodDetail.ReturnTypeDetailBoxed.Type.IsGenericType && (methodDetail.ReturnTypeDetailBoxed.InnerType == streamType || methodDetail.ReturnTypeDetailBoxed.InnerTypeDetail.BaseTypes.Contains(streamType));
                 var task = (Task)methodDetail.CallerBoxed(callerProvider, args)!;
                 await task;
-                model = methodDetail.ReturnTypeDetailBoxed.TaskResultGetter(task);
+                model = methodDetail.ReturnTypeDetailBoxed.Type.IsGenericType ? methodDetail.ReturnTypeDetailBoxed.TaskResultGetter(task) : null;
             }
             else
             {
