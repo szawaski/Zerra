@@ -115,6 +115,36 @@ namespace Zerra.Test.CQRS
         }
 
         [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task Call_Void(bool http)
+        {
+            var url = TestNetwork.NewUrl();
+            var handler = new RoutingHandler();
+
+            var server = Bus.New("server", null, null, null);
+            server.AddHandler<IRoutingQueryHandler>(handler);
+            server.AddQueryServer<IRoutingQueryHandler>(http ? new HttpCqrsServer(url, serializer, null, null, null, null) : new TcpCqrsServer(url, serializer, null, null, null));
+
+            var client = Bus.New("client", null, null, null);
+            client.AddQueryClient<IRoutingQueryHandler>(http ? new HttpCqrsClient(url, serializer, null, null, null, null) : new TcpCqrsClient(url, serializer, null, null, null));
+
+            try
+            {
+                server.Call<IRoutingQueryHandler>().Run(1);
+                client.Call<IRoutingQueryHandler>().Run(2);
+                Assert.Equal([1, 2], handler.Received);
+
+                _ = Assert.ThrowsAny<Exception>(() => client.Call<IRoutingQueryHandler>().Run(-1));
+            }
+            finally
+            {
+                await client.StopServicesAsync();
+                await server.StopServicesAsync();
+            }
+        }
+
+        [Theory]
         [InlineData(false, false)]
         [InlineData(false, true)]
         [InlineData(true, false)]
@@ -652,6 +682,7 @@ namespace Zerra.Test.CQRS
             Task<int> DoubleAsync(int value);
             Task RunAsync(int value);
             Task RunWithCancellationAsync(int value, CancellationToken cancellationToken);
+            void Run(int value);
         }
         public interface IOtherQueryHandler : IQueryHandler
         {
@@ -688,6 +719,7 @@ namespace Zerra.Test.CQRS
             public Task<int> DoubleAsync(int value) => Task.FromResult(Double(value));
             public Task RunAsync(int value) => Handle(value);
             public Task RunWithCancellationAsync(int value, CancellationToken cancellationToken) => Handle(value);
+            public void Run(int value) { if (value < 0) throw new InvalidOperationException("Failed"); Received.Enqueue(value); }
         }
 
         public static class SameNameA
